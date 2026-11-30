@@ -23,6 +23,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
@@ -993,6 +994,95 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestResponsesHTTPValidationErrorContract(t *testing.T) {
+	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(*websocket.Conn, *http.Request) {})
+	previousRetries, previousErrorLog := common.RetryTimes, constant.ErrorLogEnabled
+	common.RetryTimes, constant.ErrorLogEnabled = 1, true
+	t.Cleanup(func() { common.RetryTimes, constant.ErrorLogEnabled = previousRetries, previousErrorLog })
+
+	fixture.channel.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{
+		Routes: []dto.AdvancedCustomRoute{{
+			IncomingPath: "/v1/responses",
+			UpstreamPath: "/v1/chat/completions",
+			Converter:    relayconvert.ConverterOpenAIResponsesToOpenAIChat,
+		}},
+	}})
+	require.NoError(t, model.DB.Model(fixture.channel).Updates(map[string]any{
+		"type": constant.ChannelTypeAdvancedCustom, "settings": fixture.channel.OtherSettings,
+	}).Error)
+
+	var upstreamCalls atomic.Int32
+	fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		assert.Equal(t, "/v1/chat/completions", r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`)
+	}
+	for _, tc := range []struct {
+		name, body, code, param string
+		status                  int
+	}{
+		{"invalid effort", `{"model":"ws-billing","input":"hello","reasoning":{"effort":"bogus"}}`, "invalid_request", "reasoning.effort", http.StatusBadRequest},
+		{"missing input", `{"model":"ws-billing"}`, "invalid_request_error", "input", http.StatusBadRequest},
+		{"valid effort", `{"model":"ws-billing","input":"hello","reasoning":{"effort":"medium"}}`, "", "", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(tc.body))
+			require.NoError(t, err)
+			request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
+			request.Header.Set("Content-Type", "application/json")
+			response, err := (&http.Client{Timeout: 3 * time.Second}).Do(request)
+			require.NoError(t, err)
+			body, err := io.ReadAll(response.Body)
+			require.NoError(t, err)
+			require.NoError(t, response.Body.Close())
+			select {
+			case <-fixture.httpDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("HTTP request did not finish")
+			}
+			assert.Equal(t, tc.status, response.StatusCode, string(body))
+			if tc.status == http.StatusOK {
+				assert.EqualValues(t, 1, upstreamCalls.Load())
+				assert.Contains(t, string(body), `"object":"response"`)
+				return
+			}
+			var envelope struct {
+				Error types.OpenAIError `json:"error"`
+			}
+			require.NoError(t, common.Unmarshal(body, &envelope))
+			assert.Equal(t, tc.code, envelope.Error.Type)
+			assert.Equal(t, tc.code, envelope.Error.Code)
+			assert.Equal(t, tc.param, envelope.Error.Param)
+			assert.Contains(t, envelope.Error.Message, "request id: responses-http-billing")
+			assert.Zero(t, upstreamCalls.Load())
+		})
+	}
+
+	var logs []model.Log
+	require.NoError(t, model.LOG_DB.Where("token_id = ? AND type = ?", fixture.token.Id, model.LogTypeError).Find(&logs).Error)
+	require.Len(t, logs, 1)
+	var logDetails struct {
+		ErrorType string `json:"error_type"`
+		ErrorCode string `json:"error_code"`
+		AdminInfo struct {
+			RequestPolicy []service.PolicyEvent `json:"request_policy"`
+		} `json:"admin_info"`
+	}
+	require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &logDetails))
+	assert.Equal(t, "new_api_error", logDetails.ErrorType)
+	assert.Equal(t, "convert_request_failed", logDetails.ErrorCode)
+	var decisions []string
+	for _, event := range logDetails.AdminInfo.RequestPolicy {
+		decisions = append(decisions, event.Decision.Action+":"+event.Decision.Reason)
+		if event.Decision.Action == "failure" {
+			assert.Equal(t, "local", event.ErrorSource)
+		}
+	}
+	assert.Contains(t, decisions, "failure:local_rejection")
+	assert.Contains(t, decisions, "stop:non_retryable_error")
 }
 
 func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {

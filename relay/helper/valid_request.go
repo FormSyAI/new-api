@@ -134,6 +134,9 @@ func ExceedsMaxTokensLimit(values ...*uint) bool {
 	return false
 }
 
+// ErrResponsesInputRequired identifies a missing input field on a Responses request.
+var ErrResponsesInputRequired = errors.New("input is required")
+
 func GetAndValidateResponsesRequest(c *gin.Context) (*dto.OpenAIResponsesRequest, error) {
 	request := &dto.OpenAIResponsesRequest{}
 	err := common.UnmarshalBodyReusableNoCopy(c, request)
@@ -144,7 +147,7 @@ func GetAndValidateResponsesRequest(c *gin.Context) (*dto.OpenAIResponsesRequest
 		return nil, errors.New("model is required")
 	}
 	if request.Input == nil {
-		return nil, errors.New("input is required")
+		return nil, ErrResponsesInputRequired
 	}
 	if ExceedsMaxTokensLimit(request.MaxOutputTokens) {
 		return nil, errors.New("max_output_tokens is invalid")

@@ -93,6 +93,7 @@ const (
 type NewAPIError struct {
 	Err            error
 	RelayError     any
+	openAIFields   *OpenAIError
 	skipRetry      bool
 	recordErrorLog *bool
 	errorType      ErrorType
@@ -182,6 +183,12 @@ func (e *NewAPIError) SetMessage(message string) {
 	e.Err = errors.New(message)
 }
 
+// SetLocalOpenAIErrorFields sets the client-facing fields of a gateway error.
+// Its message and retry and logging classification are preserved.
+func (e *NewAPIError) SetLocalOpenAIErrorFields(errorType string, code ErrorCode, param string) {
+	e.openAIFields = &OpenAIError{Type: errorType, Code: code, Param: param}
+}
+
 // ToOpenAIError masks the upstream addresses in the message; pass those of the
 // channel that produced the error, or none when no channel did.
 func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {
@@ -206,6 +213,9 @@ func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {
 			Type:    string(e.errorType),
 			Param:   "",
 			Code:    e.errorCode,
+		}
+		if fields := e.openAIFields; fields != nil {
+			result.Type, result.Code, result.Param = fields.Type, fields.Code, fields.Param
 		}
 	}
 	if e.errorCode != ErrorCodeCountTokenFailed {

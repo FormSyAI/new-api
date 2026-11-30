@@ -152,6 +152,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusRequestEntityTooLarge, types.ErrOptionWithSkipRetry())
 		} else {
 			newAPIError = types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithStatusCode(http.StatusBadRequest), types.ErrOptionWithSkipRetry())
+			if relayFormat == types.RelayFormatOpenAIResponses && errors.Is(err, helper.ErrResponsesInputRequired) {
+				newAPIError.SetLocalOpenAIErrorFields("invalid_request_error", "invalid_request_error", "input")
+			}
 		}
 		return
 	}
