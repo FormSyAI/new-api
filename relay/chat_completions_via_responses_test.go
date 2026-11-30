@@ -75,6 +75,34 @@ func TestPrepareResponsesRequestRetainsConvertedAdaptor(t *testing.T) {
 	assert.Equal(t, []relaytypes.RelayFormat{relaytypes.RelayFormatOpenAIResponses, relaytypes.RelayFormatOpenAI}, info.RequestConversionChain)
 }
 
+func TestPrepareResponsesRequestMapsUnsupportedEffort(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, "glm-5.3")
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAdvancedCustom)
+	common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{
+		AdvancedCustom: &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{
+			IncomingPath: "/v1/responses", UpstreamPath: "/v1/chat/completions", Converter: relayconvert.ConverterOpenAIResponsesToOpenAIChat,
+		}}},
+	})
+	request := &dto.OpenAIResponsesRequest{
+		Model:     "glm-5.3",
+		Input:     []byte(`"hello"`),
+		Reasoning: &dto.Reasoning{Effort: "bogus"},
+	}
+	info := relaycommon.GenRelayInfoResponses(c, request)
+	_, body, closer, apiErr := PrepareResponsesRequest(c, info, request)
+	require.NotNil(t, apiErr)
+	assert.Nil(t, body)
+	assert.Nil(t, closer)
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	assert.True(t, relaytypes.IsSkipRetryError(apiErr))
+	openAIError := apiErr.ToOpenAIError()
+	assert.Equal(t, "invalid_request", openAIError.Type)
+	assert.Equal(t, "invalid_request", openAIError.Code)
+	assert.Equal(t, "reasoning.effort", openAIError.Param)
+}
+
 func TestIsResponsesEventStreamContentType(t *testing.T) {
 	tests := []struct {
 		name        string

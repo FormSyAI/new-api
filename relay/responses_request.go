@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
@@ -60,6 +62,18 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 
 	convertedRequest, err := adaptor.ConvertOpenAIResponsesRequest(c, info, *request)
 	if err != nil {
+		if c.Request.Method == http.MethodPost && info.RelayMode == relayconstant.RelayModeResponses &&
+			request.Reasoning != nil && reasoning.IsClientError(err) && errors.Is(err, reasoning.ErrUnsupportedEffort) {
+			// A converter can also reject a valid effort that its target does not support.
+			if _, effortErr := reasoning.ParseEffort(request.Reasoning.Effort); errors.Is(effortErr, reasoning.ErrUnsupportedEffort) {
+				return nil, nil, nil, types.WithOpenAIError(types.OpenAIError{
+					Message: err.Error(),
+					Type:    "invalid_request",
+					Param:   "reasoning.effort",
+					Code:    string(types.ErrorCodeInvalidRequest),
+				}, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+			}
+		}
 		return nil, nil, nil, newConvertRequestFailedError(c, info, err)
 	}
 	relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
